@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Doc de Arquitetura: Pagamentos e Conciliação</title>
+    <link rel="stylesheet" href="css/style.css">
+    <script src="js/script.js" defer></script>
+</head>
+<body>
+
+    <header>
+        <h1>Documentação de Arquitetura</h1>
+        <p>Ecossistema de Pagamentos e Conciliação (AS IS)</p>
+    </header>
+
+    <div class="layout-wrapper">
+        <aside class="sidebar">
+            <h3>Índice</h3>
+            <ul id="toc-list"></ul>
+        </aside>
+
+        <main class="main-content">
+            <div class="meta-info">
+                <strong>Data:</strong> Junho/2026<br>
+                <strong>Objetivo:</strong> Mapear o estado atual (AS IS) do fluxo de pagamentos, cancelamento (D+1) e o nível de acoplamento entre o Gateway (SCOPE) e o Conciliador (ScopeCON), visando fornecer subsídios arquiteturais para a transição para novos gateways (Ex: Fiserv).
+            </div>
+
+            <!-- SEÇÃO 1 -->
+            <section id="section-1" class="card">
+                <h2>1. Dicionário de Componentes e Papéis</h2>
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Componente</th>
+                            <th>Papel no Ecossistema Atual (AS IS)</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <tr>
+                            <td>Proxy de Pagamentos</td>
+                            <td>Atua como o "Orquestrador". Fica entre o Front-End (Checkout) e os Gateways. Abstrai regras de negócio contratuais, gerencia transações com múltiplos cartões, modelo de venda 1P e 3P (individualmente ou combinados) e trata regras específicas de Private Label.</td>
+                        </tr>
+                        <tr>
+                            <td>Wallet Interna</td>
+                            <td>Cofre de cartões. O Checkout envia apenas um hash (CPF + Cartão) para o Proxy. O Proxy consulta a Wallet para obter o Token/Criptograma e o PAN antes de enviar ao Gateway (PCI Compliance).</td>
+                        </tr>
+                        <tr>
+                            <td>Motores de Antifraude</td>
+                            <td>Sistemas (LexisNexis, Acert, ClearSale) consultados pelo Proxy após a pré-autorização (reserva de limite) e antes da captura financeira.</td>
+                        </tr>
+                        <tr>
+                            <td>SCOPE (Gateway)</td>
+                            <td>Motor de processamento (TEF/Gateway) da NCR. Recebe a transação do Proxy, comunica-se com as Adquirentes (Rede, Cielo, etc.) e realiza a Autorização/Captura.</td>
+                        </tr>
+                        <tr>
+                            <td>ScopeCON (Conciliador)</td>
+                            <td>Sistema de backoffice da NCR. Realiza o batimento financeiro (Match) entre as transações aprovadas pelo SCOPE e os extratos (EDI) enviados pelas adquirentes no dia seguinte.</td>
+                        </tr>
+                        <tr>
+                            <td>Motor de Crédito (S6/G1)</td>
+                            <td>Mainframe responsável pela gestão do pós-venda. É ele quem engatilha o processo de Cancelamento Offline (D+1).</td>
+                        </tr>
+                    </tbody>
+                </table>
+            </section>
+
+            <!-- SEÇÃO 2 (COM IMAGEM) -->
+            <section id="section-2" class="card">
+                <h2>2. Fluxo de Venda (Caminho ideal)</h2>
+                <p>O fluxo de aprovação de um pedido segue uma ordem estrita de delegação de responsabilidades:</p>
+                <ol>
+                    <li><strong>Checkout:</strong> Cliente finaliza a compra. O sistema envia os dados (incluindo o hash do cartão) para o Proxy de Pagamentos.</li>
+                    <li><strong>Tokenização:</strong> O Proxy acessa a Wallet Interna, troca o hash pelo PAN/Criptograma.</li>
+                    <li><strong>Reserva de Limite:</strong> O Proxy aciona o Gateway para fazer a pré-autorização (reservar o saldo no cartão do cliente).</li>
+                        <ol><li><strong>Tráfego Externo:</strong> O Gateway repassa essa solicitação para a Adquirente (ex: Rede, Cielo). A Adquirente aciona a Bandeira (Visa, Mastercard), que por sua vez consulta o Banco Emissor para verificar se o cliente possui saldo e se o cartão é válido. O Banco devolve o "OK" fazendo a reserva do valor, e a resposta volta até o Proxy.</li></ol>
+                    <li><strong>Análise de Risco:</strong> Com a garantia de que há saldo reservado, o Proxy aciona as ferramentas de Antifraude (LexisNexis, Acert, ClearSale) para analisar o perfil da compra.</li>
+                    <li><strong>Captura:</strong> Recebendo o "OK" do Antifraude, o Proxy comanda novamente o Gateway a realizar a captura efetiva do valor.</li>
+                        <ol><li><strong>Efetivação Externa:</strong> O Gateway avisa a Adquirente, que avisa o Banco Emissor para confirmar a cobrança da reserva feita no Passo 3. (Se houvesse reprovação por fraude no Passo 4, o Proxy comandaria o Gateway a cancelar a pré-autorização na Adquirente).</li></ol>
+                    <li><strong>Desacoplamento do Front:</strong> O pedido só é atualizado como "Aprovado" quando o Proxy finaliza todas as orquestrações (incluindo lógicas de Split).</li>
+                </ol>
+
+                <h3 style="margin-top: 30px; color: var(--gcb-blue);">Diagrama de Sequência (AS IS)</h3>
+                <div class="diagram-container">
+                    <!-- Referência para a imagem de Pagamento -->
+                    <img src="img/diagrama-pagamento.png" alt="Fluxo de Pagamento AS IS">
+                </div>
+            </section>
+
+            <!-- SEÇÃO 3 (COM IMAGEM) -->
+            <section id="section-3" class="card">
+                <h2>3. O Fluxo de Cancelamento (D+1)</h2>
+                <p>O <strong>Cancelamento de Pós-Venda (D+1) não passa pelo Proxy de Pagamentos</strong> (com exceção de transações GetNet devido a legados de contrato V1/V2).</p>
+                <ol>
+                    <li><strong>Gatilho:</strong> O cliente solicita o cancelamento via SAC/App.</li>
+                    <li><strong>Registro:</strong> A solicitação desce para o Atendimento e é registrada no Mainframe (S6/G1).</li>
+                    <li><strong>Acionamento Direto:</strong> O Motor de Crédito/Backoffice aciona o SCOPE diretamente (via API).</li>
+                    <li><strong>Comunicação Externa:</strong> O Scope recebe a solicitação de cancelamento e envia para a Adquirente.</li>
+                    <li><strong>Retorno:</strong> A Adquirente envia o arquivo de retorno. O Scope consolida o status (Acatada/Negada).</li>
+                    <li><strong>Contabilização:</strong> O sucesso da operação é devolvido ao Mainframe, que atualiza a contabilidade (B5/SAP) e libera o limite do cliente.</li>
+                </ol>
+
+                <h3 style="margin-top: 30px; color: var(--gcb-blue);">Diagrama de Cancelamento D+1 (AS IS)</h3>
+                <div class="diagram-container">
+                    <!-- Referência para a imagem de Cancelamento -->
+                    <img src="img/diagrama-cancelamento.png" alt="Fluxo de Cancelamento D+1 AS IS">
+                </div>
+            </section>
+
+            <!-- SEÇÃO 4 -->
+            <section id="section-4" class="card">
+                <h2>4. O Acoplamento Gateway vs. Conciliador</h2>
+                <p>O maior desafio para a substituição do Gateway atual reside na forma como a conciliação é alimentada hoje.</p>
+                <div class="highlight-box">
+                    <strong>Gap (as is):</strong> O SCOPE (Gateway) e o ScopeCON (Conciliador) não se comunicam via mensageria padrão. O ecossistema depende de um robô interno chamado <strong>SCOPE Transf VB</strong>. Durante a madrugada, esse processo realiza uma <strong>cópia direta de banco de dados</strong>, lendo as transações da base de produção do SCOPE e inserindo-as na base do ScopeCON.
+                </div>
+                <div class="highlight-box">
+                    <strong>O Risco:</strong> Ao plugar um gateway externo (Fiserv), esse robô perderá sua fonte de dados, paralisando a conciliação financeira da companhia.
+                </div>
+            </section>
+
+            <!-- SEÇÃO 5 -->
+            <section id="section-5" class="card">
+                <h2>5. Estratégia de Desacoplamento (Base para o TO BE)</h2>
+                <p>Com base na documentação oficial de integração da NCR, o problema de acoplamento possui uma solução nativa de contorno:</p>
+                <ul>
+                    <li><strong>O Contrato de Interface (Layout 007):</strong> O ScopeCON possui um recurso chamado <em>"Conciliação Eletrônica - Importação Padrão de Vendas"</em>. Trata-se de um layout posicional (TXT/CSV) desenhado para receber transações aprovadas por sistemas de terceiros.</li>
+                    <li><strong>Ação Necessária para o TO BE:</strong> O novo componente <strong>Orquestrador CND</strong> deverá assumir a responsabilidade de consolidar as transações aprovadas no Fiserv e gerar diariamente um arquivo seguindo o Layout 007, depositando-o no diretório de entrada do ScopeCON. Isso preserva a operação de backoffice sem exigir alterações no código legado do conciliador.</li>
+                </ul>
+            </section>
+
+            <!-- SEÇÃO 6 -->
+            <section id="section-6" class="card">
+                <h2>6. Dúvidas Abertas e Próximos Passos (Refinamento Técnico)</h2>
+                <p>Para dar seguimento ao desenho da arquitetura futura, os seguintes pontos precisam ser validados com os Engenheiros/Arquiteto da Squad:</p>
+                <ol>
+                    <li><strong>Mensageria de Estorno [Sugestão de IA]:</strong> Atualmente, os sistemas legados "ProxyCorp" e "Proxy Bandeira" fazem o roteamento das respostas de pagamento. No cenário Fiserv, o recebimento de webhooks de mudança de status (ex: estorno efetivado) substituirá esses legados ou eles ainda precisarão ser alimentados?</li>
+                    <li><strong>Integração do Motor de Backoffice:</strong> O Mainframe (S6) envia a ordem de cancelamento D+1 para o SCOPE via WebService (API) ou via geração de lote de arquivo? Precisamos mapear exatamente como o Motor vai chamar o futuro Orquestrador CND.</li>
+                        <ol><li>Oportunidade: Solicitar aos responsáveis pelo Motor de Crédito exemplos de requisições que são feitas para o gateway (diferentes cenários: cartão de crédito, dois cartões, Cartões private label,Pix, etc).</li></ol>
+                    <li><strong>Retentativa (Retry):</strong> Como o sistema atual lida com <em>timeouts</em> ou indisponibilidades da adquirente durante um pedido de cancelamento D+1? Existe uma fila de retentativa automática ou o processo cai para tratamento manual na tesouraria?</li>
+                </ol>
+            </section>
+
+            <div class="footer-note">
+                Mapeamento realizado com base em Atas de KT Técnico, Fluxogramas Visuais de Arquitetura e Manuais de Usuário e Integração NCR Scope/ScopeCON.
+            </div>
+        </main>
+    </div>
+</body>
+</html>
